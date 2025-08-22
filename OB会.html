@@ -1,0 +1,713 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <title>卓球団体戦 管理（選手→ランダムチーム→予選リーグ→順位別トーナメント）</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    :root{
+      --border:#cfcfcf;
+      --muted:#666;
+      --accent:#0b74d1;
+      --ok:#0a7b2e;
+      --bad:#a12424;
+      --bg:#fff;
+    }
+    body{font-family:system-ui,Segoe UI,Roboto,Helvetica,Arial,sans-serif;margin:18px;line-height:1.55;background:var(--bg);}
+    h1{margin:0 0 6px}
+    h2{margin:22px 0 8px;border-left:4px solid #444;padding-left:8px}
+    h3{margin:12px 0 8px}
+    .muted{color:var(--muted)}
+    .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+    input,button,select,label{padding:6px 10px;margin:4px}
+    button{cursor:pointer}
+    .card{border:1px solid var(--border);border-radius:10px;padding:12px;margin:12px 0;background:#fff}
+    .team{border:1px solid #333;border-radius:10px;padding:10px;margin:8px 0}
+    ul{list-style:none;padding:0}
+    li{margin:4px 0}
+    table{border-collapse:collapse;width:100%;max-width:860px}
+    th,td{border:1px solid var(--border);padding:6px 8px;text-align:center}
+    th{background:#f6f6f6}
+    .success{color:var(--ok);font-weight:600}
+    .danger{color:var(--bad);font-weight:600}
+    .grid{display:grid;gap:12px}
+    .grid-2{grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
+    .sticky{position:sticky;bottom:8px;background:#fff;border-top:1px dashed var(--border);padding:8px 6px}
+    .pill{display:inline-block;border:1px solid var(--border);border-radius:999px;padding:2px 10px;margin:0 6px 0 0}
+    .section-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+    .notice{background:#fff7d6;border:1px solid #e6d796;padding:8px 10px;border-radius:6px}
+    .hidden{display:none !important}
+    .small{font-size:0.92rem;}
+    .mono{font-family:ui-monospace,Consolas,monospace;}
+  </style>
+</head>
+<body>
+  <h1>卓球団体戦 管理</h1>
+  <p class="muted">選手登録 → ランダムにチーム分け（チーム数指定） → 自分のチームを選択 → 予選リーグ（リーグ数可変） → 順位別トーナメント。団体戦は「シングル4＋ダブルス1（各2セット先取）」。</p>
+
+  <!-- 1. 選手登録 -->
+  <h2>1. 選手登録</h2>
+  <div class="row">
+    <input type="text" id="playerName" placeholder="選手名（例：山田 太郎）" />
+    <button type="button" onclick="addPlayer()">追加</button>
+    <button type="button" onclick="clearPlayers()">全削除</button>
+  </div>
+  <ul id="playerList"></ul>
+
+  <!-- 2. チーム分け（チーム数指定でランダム振り分け） -->
+  <h2>2. チーム分け（ランダム）</h2>
+  <div class="row">
+    <label>チーム数：
+      <input type="number" id="teamCount" min="2" value="4" />
+    </label>
+    <button type="button" onclick="randomAssignTeams()">ランダムに振り分け</button>
+    <button type="button" onclick="shuffleTeams()">チーム順をランダム化</button>
+  </div>
+  <div id="teams" class="grid grid-2"></div>
+  <p class="muted small">※ 余りは1人ずつ順番に各チームへ配分します。</p>
+
+  <!-- 3. 表示フィルター（自分のチームを選択） -->
+  <h2>3. 表示フィルター</h2>
+  <div class="row">
+    <label>自分のチーム：
+      <select id="myTeamSelect"></select>
+    </label>
+    <label class="pill"><input type="checkbox" id="onlyMine" /> 自分のチームの関係するリーグ・トーナメントのみ表示</label>
+    <button type="button" onclick="applyFilter()">反映</button>
+  </div>
+
+  <!-- 4. 予選リーグ（総当たり） -->
+  <h2>4. 予選リーグ（総当たり）</h2>
+  <div class="row">
+    <label>リーグ数：
+      <input type="number" id="leagueCount" min="1" value="4" />
+    </label>
+    <button type="button" onclick="buildGroupsAndTournaments()">リーグを作成／再作成</button>
+  </div>
+  <div id="groupsWrap"></div>
+
+  <!-- 5. 順位別トーナメント -->
+  <h2>5. 順位別トーナメント</h2>
+  <div id="tournamentsWrap"></div>
+
+  <div class="sticky">
+    <button type="button" onclick="recalcAll()">全体を再計算（リーグ順位→トーナメント反映）</button>
+  </div>
+
+  <script>
+    // ====== データ ======
+    let players = [];       // 選手（個人）
+    let teams = [];         // チーム = 配列（各要素が選手名の配列）
+    let groups = [];        // 予選リーグ（グループ配列）
+    let tournaments = {};   // 順位別トーナメント {rank: bracket}
+
+    // localStorage keys
+    const LS_PLAYERS = "tt_players_v3";
+    const LS_TEAMS = "tt_teams_v3";
+    const LS_TEAM_COUNT = "tt_team_count_v3";
+    const LS_LEAGUE_COUNT = "tt_league_count_v3";
+    const LS_MY_TEAM = "tt_my_team_v3";
+    const LS_ONLY_MINE = "tt_only_mine_v3";
+
+    const SUB_MATCH_LABELS = ["シングルス①","シングルス②","ダブルス","シングルス③","シングルス④"];
+
+    // ====== Util ======
+    function shuffleArray(arr){
+      for(let i=arr.length-1;i>0;i--){
+        const j=Math.floor(Math.random()*(i+1));
+        [arr[i],arr[j]]=[arr[j],arr[i]];
+      }
+      return arr;
+    }
+    function teamName(i){ return `チーム${i+1}`; }
+    function getTeamCount(){ return Math.max(2, parseInt(document.getElementById("teamCount").value||"2", 10)); }
+    function getLeagueCount(){ return Math.max(1, parseInt(document.getElementById("leagueCount").value||"1", 10)); }
+
+    // ====== localStorage ======
+    function savePlayers(){ localStorage.setItem(LS_PLAYERS, JSON.stringify(players)); }
+    function loadPlayers(){
+      const data = localStorage.getItem(LS_PLAYERS);
+      if(data){ try{ players = JSON.parse(data)||[]; } catch(e){ players = []; } }
+      renderPlayers();
+    }
+    function saveTeams(){
+      localStorage.setItem(LS_TEAMS, JSON.stringify(teams));
+      localStorage.setItem(LS_TEAM_COUNT, String(getTeamCount()));
+    }
+    function loadTeams(){
+      const data = localStorage.getItem(LS_TEAMS);
+      if(data){ try{ teams = JSON.parse(data)||[]; } catch(e){ teams = []; } }
+      const tc = localStorage.getItem(LS_TEAM_COUNT);
+      if(tc){ document.getElementById("teamCount").value = tc; }
+      renderTeams();
+      rebuildMyTeamSelect();
+    }
+    function saveLeagueCount(){ localStorage.setItem(LS_LEAGUE_COUNT, String(getLeagueCount())); }
+    function loadLeagueCount(){
+      const v = localStorage.getItem(LS_LEAGUE_COUNT);
+      if(v){ document.getElementById("leagueCount").value = v; }
+    }
+    function saveMyFilter(){
+      localStorage.setItem(LS_MY_TEAM, String(document.getElementById("myTeamSelect").value));
+      localStorage.setItem(LS_ONLY_MINE, document.getElementById("onlyMine").checked ? "1":"0");
+    }
+    function loadMyFilter(){
+      const mt = localStorage.getItem(LS_MY_TEAM);
+      const om = localStorage.getItem(LS_ONLY_MINE);
+      if(mt !== null) document.getElementById("myTeamSelect").value = mt;
+      if(om !== null) document.getElementById("onlyMine").checked = om === "1";
+    }
+
+    // ====== 1. 選手登録 ======
+    function addPlayer(){
+      const name = document.getElementById("playerName").value.trim();
+      if(!name) return;
+      players.push(name);
+      document.getElementById("playerName").value = "";
+      renderPlayers();
+      savePlayers();
+    }
+    function clearPlayers(){
+      if(!confirm("選手リストを全削除しますか？")) return;
+      players = [];
+      renderPlayers();
+      savePlayers();
+    }
+    function renderPlayers(){
+      const list = document.getElementById("playerList");
+      list.innerHTML = "";
+      players.forEach((p,i)=>{
+        const li = document.createElement("li");
+        li.textContent = p + " ";
+        const del = document.createElement("button");
+        del.type="button"; del.textContent="削除";
+        del.onclick=()=>{
+          players.splice(i,1);
+          renderPlayers();
+          savePlayers();
+        };
+        li.appendChild(del);
+        list.appendChild(li);
+      });
+    }
+
+    // ====== 2. チーム分け（ランダム） ======
+    function randomAssignTeams(){
+      const nTeams = getTeamCount();
+      if(players.length < nTeams){
+        alert("選手数がチーム数より少ないため、チームを作成できません。");
+        return;
+      }
+      const shuffled = shuffleArray([...players]);
+      // 空チームを用意
+      teams = Array.from({length:nTeams}, ()=>[]);
+      // まず均等に配る（丸める）
+      const base = Math.floor(shuffled.length / nTeams);
+      const overflow = shuffled.length - base * nTeams;
+      let idx = 0;
+
+      // base 人ずつ配分
+      for(let t=0;t<nTeams;t++){
+        for(let k=0;k<base;k++){ teams[t].push(shuffled[idx++]); }
+      }
+      // 余りを1人ずつラウンドロビン
+      for(let r=0;r<overflow;r++){
+        teams[r % nTeams].push(shuffled[idx++]);
+      }
+
+      renderTeams();
+      rebuildMyTeamSelect();
+      saveTeams();
+
+      // チームができたら既存のリーグ／トナメはリセット表示に
+      document.getElementById("groupsWrap").innerHTML = `<div class="muted">「リーグ数」を指定して「リーグを作成／再作成」を押してください。</div>`;
+      document.getElementById("tournamentsWrap").innerHTML = `<div class="muted">リーグ結果が進むと順位別トーナメントが表示されます。</div>`;
+    }
+
+    function shuffleTeams(){
+      if(teams.length===0){ alert("先にチームを作成してください。"); return; }
+      shuffleArray(teams);
+      renderTeams();
+      rebuildMyTeamSelect();
+      saveTeams();
+    }
+
+    function renderTeams(){
+      const dom = document.getElementById("teams");
+      dom.innerHTML = "";
+      if(teams.length===0){
+        dom.innerHTML=`<div class="muted">チームは未作成です。上でチーム数を指定して「ランダムに振り分け」を押してください。</div>`;
+        return;
+      }
+      teams.forEach((members,idx)=>{
+        const div=document.createElement("div");
+        div.className="team";
+        const membersHtml = members.length ? members.map(m=>`<li>${m}</li>`).join("") : "<li class='muted'>（メンバーなし）</li>";
+        div.innerHTML=`
+          <strong>${teamName(idx)}</strong>
+          <ul>${membersHtml}</ul>
+        `;
+        dom.appendChild(div);
+      });
+    }
+
+    // 自分のチーム選択
+    function rebuildMyTeamSelect(){
+      const sel=document.getElementById("myTeamSelect");
+      sel.innerHTML="";
+      const optAll=document.createElement("option");
+      optAll.value="-1"; optAll.textContent="（未選択）";
+      sel.appendChild(optAll);
+      teams.forEach((members,idx)=>{
+        const o=document.createElement("option");
+        o.value=String(idx);
+        o.textContent=`${teamName(idx)}（${members.length}人）`;
+        sel.appendChild(o);
+      });
+      loadMyFilter();
+    }
+
+    // ====== 4. 予選リーグ生成 ======
+    function buildGroupsAndTournaments(){
+      if(teams.length < 2){ alert("チームを作成してください。"); return; }
+      const G = getLeagueCount();
+      saveLeagueCount();
+
+      // チームをリーグ数に順送りで配分
+      const buckets = Array.from({length:G}, ()=>[]);
+      teams.forEach((_,i)=>{ buckets[i % G].push(i); });
+
+      // 各グループの総当たり対戦を生成
+      groups = buckets.map((arr,gi)=>({
+        groupIndex: gi,
+        teamIndices: arr,
+        fixtures: buildRoundRobinFixtures(arr),
+        standings: []
+      }));
+
+      renderGroups();
+      buildTournaments(); // 空の（または確定済みにも対応）トナメ初期化
+      applyFilter();
+    }
+
+    function buildRoundRobinFixtures(teamIdxArr){
+      const fx=[];
+      let idCounter=0;
+      for(let i=0;i<teamIdxArr.length;i++){
+        for(let j=i+1;j<teamIdxArr.length;j++){
+          fx.push(makeTeamMatchObject(idCounter++, teamIdxArr[i], teamIdxArr[j]));
+        }
+      }
+      return fx;
+    }
+
+    function makeTeamMatchObject(id, t1, t2){
+      return {
+        id, t1, t2,
+        sub: SUB_MATCH_LABELS.map(lbl=>({type: lbl, winner: null})),
+        subWinsT1:0, subWinsT2:0,
+        winner:null
+      };
+    }
+
+    function renderGroups(){
+      const wrap=document.getElementById("groupsWrap");
+      wrap.innerHTML="";
+      if(groups.length===0){ wrap.innerHTML=`<div class="muted">リーグがありません。</div>`; return; }
+
+      groups.forEach(gr=>{
+        const card=document.createElement("div");
+        card.className="card group-card";
+        card.dataset.groupindex=String(gr.groupIndex);
+
+        const title=document.createElement("div");
+        title.className="section-title";
+        title.innerHTML=`<h3 style="margin:0">グループ ${gr.groupIndex+1}</h3><span class="muted small">チーム：${gr.teamIndices.map(i=>`${teamName(i)}`).join(", ")}</span>`;
+        card.appendChild(title);
+
+        gr.fixtures.forEach((fx)=>{
+          const mCard=document.createElement("div");
+          mCard.className="card";
+          mCard.innerHTML=`<h4 style="margin:0 0 8px">${teamName(fx.t1)} vs ${teamName(fx.t2)}</h4>`;
+
+          SUB_MATCH_LABELS.forEach((name,mi)=>{
+            const tbl=document.createElement("table");
+            tbl.innerHTML=`
+              <tr><th colspan="3">${name}</th></tr>
+              <tr><th>セット</th><th>${teamName(fx.t1)}</th><th>${teamName(fx.t2)}</th></tr>
+              ${[1,2,3].map(s=>`
+                <tr>
+                  <td>${s}</td>
+                  <td><input type="number" min="0" id="g${gr.groupIndex}f${fx.id}m${mi}s${s}t1"></td>
+                  <td><input type="number" min="0" id="g${gr.groupIndex}f${fx.id}m${mi}s${s}t2"></td>
+                </tr>
+              `).join("")}
+            `;
+            mCard.appendChild(tbl);
+
+            const btn=document.createElement("button");
+            btn.type="button";
+            btn.textContent="この試合の結果判定";
+            btn.onclick=()=>calcSubMatchGroup(gr.groupIndex, fx.id, mi);
+            mCard.appendChild(btn);
+
+            const p=document.createElement("p");
+            p.id=`g${gr.groupIndex}f${fx.id}m${mi}res`;
+            p.className="muted";
+            p.textContent="未決定";
+            mCard.appendChild(p);
+          });
+
+          const line=document.createElement("p");
+          line.id=`g${gr.groupIndex}f${fx.id}teamres`;
+          line.innerHTML=`<strong>団体戦結果:</strong> 未決定`;
+          mCard.appendChild(line);
+
+          const btnTeam=document.createElement("button");
+          btnTeam.type="button";
+          btnTeam.textContent="この団体戦を確定";
+          btnTeam.onclick=()=>finalizeTeamMatchGroup(gr.groupIndex, fx.id);
+          mCard.appendChild(btnTeam);
+
+          card.appendChild(mCard);
+        });
+
+        const stTitle=document.createElement("h4");
+        stTitle.textContent="グループ順位";
+        card.appendChild(stTitle);
+        const stDiv=document.createElement("div");
+        stDiv.id=`group${gr.groupIndex}_standings`;
+        card.appendChild(stDiv);
+
+        wrap.appendChild(card);
+      });
+
+      recalcAllGroups();
+    }
+
+    // ====== グループの試合判定 ======
+    function calcSubMatchGroup(gIndex, fixtureId, subIdx){
+      const gr=groups.find(g=>g.groupIndex===gIndex); if(!gr) return;
+      const fx=gr.fixtures.find(f=>f.id===fixtureId); if(!fx) return;
+
+      const key=(s,side)=>`g${gIndex}f${fixtureId}m${subIdx}s${s}${side}`;
+      let w1=0,w2=0;
+      for(let s=1;s<=3;s++){
+        const v1=parseInt(document.getElementById(key(s,"t1")).value||"0",10);
+        const v2=parseInt(document.getElementById(key(s,"t2")).value||"0",10);
+        if(v1===0&&v2===0) continue;
+        if(v1>v2) w1++; else if(v2>v1) w2++;
+        if(w1===2||w2===2) break;
+      }
+
+      const res=document.getElementById(`g${gIndex}f${fixtureId}m${subIdx}res`);
+      if(w1>w2){ fx.sub[subIdx].winner="t1"; res.textContent=`勝者: ${teamName(fx.t1)}`; res.className="success"; }
+      else if(w2>w1){ fx.sub[subIdx].winner="t2"; res.textContent=`勝者: ${teamName(fx.t2)}`; res.className="success"; }
+      else { fx.sub[subIdx].winner=null; res.textContent="未決定"; res.className="muted"; }
+
+      updateTeamSubWins(fx);
+      updateTeamMatchLineGroup(gIndex,fx);
+    }
+
+    function updateTeamSubWins(fx){
+      let t1=0,t2=0;
+      fx.sub.forEach(s=>{ if(s.winner==="t1") t1++; else if(s.winner==="t2") t2++; });
+      fx.subWinsT1=t1; fx.subWinsT2=t2;
+    }
+    function updateTeamMatchLineGroup(gIndex,fx){
+      const line=document.getElementById(`g${gIndex}f${fx.id}teamres`);
+      const status=`個人試合: ${teamName(fx.t1)} ${fx.subWinsT1} - ${fx.subWinsT2} ${teamName(fx.t2)}`;
+      if(fx.winner==="t1"){ line.innerHTML=`<strong>団体戦結果:</strong> 勝者 ${teamName(fx.t1)}（${status}）`; line.className="success";}
+      else if(fx.winner==="t2"){ line.innerHTML=`<strong>団体戦結果:</strong> 勝者 ${teamName(fx.t2)}（${status}）`; line.className="success";}
+      else { line.innerHTML=`<strong>団体戦結果:</strong> 未決定（${status}）`; line.className=""; }
+    }
+    function finalizeTeamMatchGroup(gIndex, fixtureId){
+      const gr=groups.find(g=>g.groupIndex===gIndex); if(!gr) return;
+      const fx=gr.fixtures.find(f=>f.id===fixtureId); if(!fx) return;
+      updateTeamSubWins(fx);
+      if(fx.subWinsT1>=3) fx.winner="t1";
+      else if(fx.subWinsT2>=3) fx.winner="t2";
+      else { alert("まだ勝者が決まりません（個人試合の勝ちが3に到達していません）。"); fx.winner=null; }
+      updateTeamMatchLineGroup(gIndex,fx);
+      recalcGroupStandings(gr);
+      buildTournaments();
+      applyFilter();
+    }
+
+    // ====== グループ順位 ======
+    function recalcAllGroups(){ groups.forEach(gr=>recalcGroupStandings(gr)); }
+    function recalcGroupStandings(gr){
+      const stat=gr.teamIndices.map(()=>({wins:0,losses:0,subWins:0,subLosses:0}));
+      gr.fixtures.forEach(fx=>{
+        const i1=gr.teamIndices.indexOf(fx.t1);
+        const i2=gr.teamIndices.indexOf(fx.t2);
+        if(i1>=0){ stat[i1].subWins+=fx.subWinsT1; stat[i1].subLosses+=fx.subWinsT2; }
+        if(i2>=0){ stat[i2].subWins+=fx.subWinsT2; stat[i2].subLosses+=fx.subWinsT1; }
+        if(fx.winner==="t1"){ if(i1>=0) stat[i1].wins++; if(i2>=0) stat[i2].losses++; }
+        else if(fx.winner==="t2"){ if(i2>=0) stat[i2].wins++; if(i1>=0) stat[i1].losses++; }
+      });
+
+      const rows = gr.teamIndices.map((teamIdx,localIdx)=>({
+        teamIdx,
+        wins: stat[localIdx].wins,
+        losses: stat[localIdx].losses,
+        subWins: stat[localIdx].subWins,
+        subLosses: stat[localIdx].subLosses,
+        subDiff: stat[localIdx].subWins - stat[localIdx].subLosses
+      }));
+
+      rows.sort((a,b)=>{
+        if(b.wins!==a.wins) return b.wins-a.wins;
+        if(b.subDiff!==a.subDiff) return b.subDiff-a.subDiff;
+        return a.losses-b.losses;
+      });
+
+      gr.standings = rows;
+
+      const dom=document.getElementById(`group${gr.groupIndex}_standings`);
+      let html=`
+        <table>
+          <tr><th>順位</th><th>チーム</th><th>団体 勝</th><th>団体 敗</th><th>個人 勝</th><th>個人 敗</th><th>差</th></tr>
+      `;
+      rows.forEach((r,i)=>{
+        html+=`<tr>
+          <td>${i+1}</td>
+          <td>${teamName(r.teamIdx)}</td>
+          <td>${r.wins}</td><td>${r.losses}</td>
+          <td>${r.subWins}</td><td>${r.subLosses}</td>
+          <td>${r.subDiff}</td>
+        </tr>`;
+      });
+      html+=`</table>`;
+      dom.innerHTML=html;
+    }
+
+    // ====== 順位別トーナメント ======
+    function nextPow2(n){ let p=1; while(p<n) p<<=1; return p; }
+    function buildTournaments(){
+      tournaments = {};
+      if(groups.length===0){
+        document.getElementById("tournamentsWrap").innerHTML=`<div class="muted">グループがありません。</div>`;
+        return;
+      }
+      const maxRank = Math.max(...groups.map(g=>g.teamIndices.length));
+      for(let rank=1; rank<=maxRank; rank++){
+        const entrants = [];
+        groups.forEach(g=>{
+          if(!g.standings || g.standings.length < rank) return;
+          const r = g.standings[rank-1];
+          if(r) entrants.push(r.teamIdx);
+        });
+        if(entrants.length===0) continue;
+        tournaments[rank] = buildSingleElimBracket(entrants);
+      }
+      renderTournaments();
+    }
+    function buildSingleElimBracket(teamIdxArr){
+      const n = teamIdxArr.length;
+      const size = nextPow2(n);
+      const entrants = [...teamIdxArr];
+      const round1=[];
+      for(let i=0;i<size;i+=2){
+        const a = entrants.shift() ?? null;
+        const b = entrants.shift() ?? null;
+        round1.push(makeBracketMatchObject(a,b));
+      }
+      const rounds = [round1];
+      let rSize = round1.length;
+      while(rSize>1){
+        const rnd=[];
+        for(let i=0;i<rSize;i+=2){ rnd.push(makeBracketMatchObject(null,null)); }
+        rounds.push(rnd);
+        rSize=rnd.length;
+      }
+      return { rounds };
+    }
+    function makeBracketMatchObject(a,b){
+      return {
+        a,b,
+        sub: SUB_MATCH_LABELS.map(lbl=>({type: lbl, winner: null})),
+        subWinsA:0, subWinsB:0,
+        winner:null
+      };
+    }
+    function renderTournaments(){
+      const wrap=document.getElementById("tournamentsWrap");
+      wrap.innerHTML="";
+      const ranks=Object.keys(tournaments).map(x=>parseInt(x,10)).sort((a,b)=>a-b);
+      if(ranks.length===0){
+        wrap.innerHTML=`<div class="muted">順位別トーナメントは、各グループの順位が確定すると表示されます。</div>`;
+        return;
+      }
+      ranks.forEach(rank=>{
+        const br=tournaments[rank];
+        const card=document.createElement("div");
+        card.className="card tour-card";
+        card.dataset.rank=String(rank);
+        const title=document.createElement("h3");
+        title.innerHTML=`${rank}位トーナメント`;
+        card.appendChild(title);
+
+        br.rounds.forEach((rnd,ri)=>{
+          const rTitle=document.createElement("h4");
+          const label=(ri===br.rounds.length-1)?"決勝":`ラウンド ${ri+1}`;
+          rTitle.textContent=label;
+          card.appendChild(rTitle);
+
+          rnd.forEach((m,mi)=>{
+            const mCard=document.createElement("div");
+            mCard.className="card";
+            const aName=(m.a!=null)?teamName(m.a):"(bye/未定)";
+            const bName=(m.b!=null)?teamName(m.b):"(bye/未定)";
+            mCard.innerHTML=`<h4 style="margin:0 0 8px">${aName} vs ${bName}</h4>`;
+
+            SUB_MATCH_LABELS.forEach((name,si)=>{
+              const tbl=document.createElement("table");
+              tbl.innerHTML=`
+                <tr><th colspan="3">${name}</th></tr>
+                <tr><th>セット</th><th>${aName}</th><th>${bName}</th></tr>
+                ${[1,2,3].map(s=>`
+                  <tr>
+                    <td>${s}</td>
+                    <td><input type="number" min="0" id="tr${rank}r${ri}m${mi}s${s}a"></td>
+                    <td><input type="number" min="0" id="tr${rank}r${ri}m${mi}s${s}b"></td>
+                  </tr>
+                `).join("")}
+              `;
+              mCard.appendChild(tbl);
+
+              const btn=document.createElement("button");
+              btn.type="button";
+              btn.textContent="この試合の結果判定";
+              btn.onclick=()=>calcSubMatchTournament(rank,ri,mi,si);
+              mCard.appendChild(btn);
+
+              const p=document.createElement("p");
+              p.id=`tr${rank}r${ri}m${mi}sres${si}`;
+              p.className="muted";
+              p.textContent="未決定";
+              mCard.appendChild(p);
+            });
+
+            const line=document.createElement("p");
+            line.id=`tr${rank}r${ri}m${mi}teamres`;
+            line.innerHTML=`<strong>団体戦結果:</strong> 未決定`;
+            mCard.appendChild(line);
+
+            const btnTeam=document.createElement("button");
+            btnTeam.type="button";
+            btnTeam.textContent="この団体戦を確定（勝者を次ラウンドへ）";
+            btnTeam.onclick=()=>finalizeTournamentMatch(rank,ri,mi);
+            mCard.appendChild(btnTeam);
+
+            card.appendChild(mCard);
+          });
+        });
+
+        wrap.appendChild(card);
+      });
+    }
+    function calcSubMatchTournament(rank,ri,mi,si){
+      const br=tournaments[rank]; if(!br) return;
+      const match=br.rounds[ri][mi]; if(!match) return;
+      const key=(s,side)=>`tr${rank}r${ri}m${mi}s${s}${side}`;
+      let wa=0, wb=0;
+      for(let s=1;s<=3;s++){
+        const va=parseInt(document.getElementById(key(s,"a")).value||"0",10);
+        const vb=parseInt(document.getElementById(key(s,"b")).value||"0",10);
+        if(va===0&&vb===0) continue;
+        if(va>vb) wa++; else if(vb>va) wb++;
+        if(wa===2||wb===2) break;
+      }
+      const res=document.getElementById(`tr${rank}r${ri}m${mi}sres${si}`);
+      if(wa>wb){ match.sub[si].winner="a"; res.textContent="勝者: 左（A側）"; res.className="success"; }
+      else if(wb>wa){ match.sub[si].winner="b"; res.textContent="勝者: 右（B側）"; res.className="success"; }
+      else { match.sub[si].winner=null; res.textContent="未決定"; res.className="muted"; }
+
+      updateTournamentMatchLine(rank,ri,mi);
+    }
+    function updateTournamentMatchLine(rank,ri,mi){
+      const br=tournaments[rank]; if(!br) return;
+      const match=br.rounds[ri][mi]; if(!match) return;
+      let a=0,b=0;
+      match.sub.forEach(s=>{ if(s.winner==="a") a++; else if(s.winner==="b") b++; });
+      match.subWinsA=a; match.subWinsB=b;
+      const line=document.getElementById(`tr${rank}r${ri}m${mi}teamres`);
+      const aName=(match.a!=null)?teamName(match.a):"A側";
+      const bName=(match.b!=null)?teamName(match.b):"B側";
+      const status=`個人試合: ${aName} ${a} - ${b} ${bName}`;
+      if(match.winner==="a"){ line.innerHTML=`<strong>団体戦結果:</strong> 勝者 ${aName}（${status}）`; line.className="success"; }
+      else if(match.winner==="b"){ line.innerHTML=`<strong>団体戦結果:</strong> 勝者 ${bName}（${status}）`; line.className="success"; }
+      else { line.innerHTML=`<strong>団体戦結果:</strong> 未決定（${status}）`; line.className=""; }
+    }
+    function finalizeTournamentMatch(rank,ri,mi){
+      const br=tournaments[rank]; if(!br) return;
+      const match=br.rounds[ri][mi]; if(!match) return;
+      if(match.a!=null && match.b==null){ match.winner="a"; }
+      else if(match.b!=null && match.a==null){ match.winner="b"; }
+      else {
+        if(match.subWinsA>=3) match.winner="a";
+        else if(match.subWinsB>=3) match.winner="b";
+        else { alert("まだ勝者が決まりません（個人試合の勝ちが3に到達していません）。"); return; }
+      }
+      updateTournamentMatchLine(rank,ri,mi);
+
+      const nextRound=br.rounds[ri+1];
+      if(nextRound){
+        const winTeamIdx=(match.winner==="a")?match.a:match.b;
+        const nextMatchIndex=Math.floor(mi/2);
+        const nextSlotIsA=(mi%2===0);
+        if(nextSlotIsA) nextRound[nextMatchIndex].a=winTeamIdx;
+        else nextRound[nextMatchIndex].b=winTeamIdx;
+      }
+    }
+
+    // ====== 再計算・フィルタ ======
+    function recalcAll(){
+      recalcAllGroups();
+      buildTournaments();
+      applyFilter();
+    }
+    function applyFilter(){
+      const myTeam=parseInt(document.getElementById("myTeamSelect").value||"-1",10);
+      const onlyMine=document.getElementById("onlyMine").checked;
+      saveMyFilter();
+
+      // グループ表示
+      document.querySelectorAll(".group-card").forEach(el=>{
+        if(!onlyMine || myTeam<0){ el.classList.remove("hidden"); return; }
+        const gIndex=parseInt(el.dataset.groupindex,10);
+        const g=groups.find(x=>x.groupIndex===gIndex);
+        const inGroup = g ? g.teamIndices.includes(myTeam) : false;
+        if(inGroup) el.classList.remove("hidden"); else el.classList.add("hidden");
+      });
+
+      // トーナメント表示
+      document.querySelectorAll(".tour-card").forEach(el=>{
+        if(!onlyMine || myTeam<0){ el.classList.remove("hidden"); return; }
+        const rank=parseInt(el.dataset.rank,10);
+        const br=tournaments[rank];
+        if(!br){ el.classList.add("hidden"); return; }
+        let has=false;
+        br.rounds.forEach(r=>r.forEach(m=>{
+          if(m.a===myTeam || m.b===myTeam) has=true;
+        }));
+        if(has) el.classList.remove("hidden"); else el.classList.add("hidden");
+      });
+    }
+
+    // ====== 起動時 ======
+    window.onload=()=>{
+      loadPlayers();
+      loadTeams();
+      loadLeagueCount();
+      rebuildMyTeamSelect();
+      loadMyFilter();
+
+      // 初期メッセージ
+      document.getElementById("groupsWrap").innerHTML=`<div class="muted">チームを作成後、「リーグ数」を指定してリーグを作成してください。</div>`;
+      document.getElementById("tournamentsWrap").innerHTML=`<div class="muted">グループ順位が確定すると自動で表示されます。</div>`;
+    };
+  </script>
+</body>
+</html>
